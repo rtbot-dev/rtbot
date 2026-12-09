@@ -16,6 +16,8 @@ namespace rtbot {
 class Collector : public Operator {
  public:
   Collector(std::string id, const std::vector<std::string>& port_types) : Operator(std::move(id)) {
+    // A sink holds everything it is sent until the host drains it.
+    set_max_queue_messages(0);
     if (port_types.empty()) {
       throw std::runtime_error("Collector must have at least one port type");
     }

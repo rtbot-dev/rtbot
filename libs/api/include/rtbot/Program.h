@@ -113,6 +113,7 @@ class Program {
     entry->receive_data_buffer(data, num_rows, num_cols, times,
                                  port_info.index, /*debug=*/false);
     entry->execute(false);
+    trim_input_queues();
     return collect_outputs(false);
   }
 
@@ -269,6 +270,13 @@ class Program {
     auto port_info = OperatorJson::parse_port_name(port_id);
     operators_[entry_operator_id_]->receive_data(std::move(msg), port_info.index);
     operators_[entry_operator_id_]->execute(debug);
+    trim_input_queues();
+  }
+
+  // Once a pass has finished, anything still queued is waiting on an input
+  // that has not arrived; each operator keeps at most its bound of those.
+  void trim_input_queues() {
+    for (auto& [_, op] : operators_) op->trim_input_queues();
   }
 
   void send_batch_to_entry(
@@ -288,6 +296,7 @@ class Program {
       entry->receive_data_batch(cloned, port_info.index, debug);
     }
     entry->execute(debug);
+    trim_input_queues();
   }
 
   ProgramMsgBatch collect_outputs(bool debug_mode = false) {
