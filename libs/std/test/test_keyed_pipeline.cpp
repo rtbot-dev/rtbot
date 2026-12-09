@@ -3,6 +3,7 @@
 #include <vector>
 
 #include "rtbot/Collector.h"
+#include "rtbot/Join.h"
 #include "rtbot/std/CumulativeSum.h"
 #include "rtbot/std/KeyedPipeline.h"
 #include "rtbot/std/VectorExtract.h"
@@ -595,5 +596,36 @@ SCENARIO("KeyedPipeline computed key: JSON roundtrip via OperatorJson", "[keyed_
     REQUIRE(j.contains("key_index"));
     REQUIRE_FALSE(j.contains("keyColumnIndices"));
     REQUIRE(j["key_index"] == 0);
+  }
+}
+
+SCENARIO("KeyedPipeline bounds the queues of every key's operators", "[keyed_pipeline][queue_bound]") {
+  // Each key gets a join that only ever receives its first input, so it can never emit.
+  auto joins = std::make_shared<std::vector<std::shared_ptr<Join>>>();
+  KeyedPipeline::SubGraphFactory factory = [joins]() -> SubGraph {
+    SubGraph sg;
+    auto join = std::make_shared<Join>("join", std::vector<std::string>{"vector_number", "vector_number"});
+    join->set_max_queue_messages(5);
+    joins->push_back(join);
+    sg.operators["join"] = join;
+    sg.entry = join;
+    sg.output = join;
+    return sg;
+  };
+  auto kp = make_keyed_pipeline("kp_bound", 0, factory);
+
+  for (timestamp_t t = 1; t <= 200; ++t) {
+    const double key = t % 2 == 0 ? 1.0 : 2.0;
+    kp->receive_data(create_message<VectorNumberData>(t, VectorNumberData{{key, double(t)}}), 0);
+    kp->execute();
+    kp->trim_input_queues();
+  }
+
+  REQUIRE(kp->num_keys() == 2);
+  REQUIRE(joins->size() == 2);
+  REQUIRE(kp->get_data_queue(0).empty());
+  for (const auto& join : *joins) {
+    REQUIRE(join->get_data_queue(0).size() == 5);
+    REQUIRE(join->get_data_queue(0).back()->time >= 199);
   }
 }

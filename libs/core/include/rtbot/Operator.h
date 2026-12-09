@@ -3,10 +3,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -26,6 +29,33 @@ namespace rtbot {
 // emit_output overload; smaller queues pay more in vector allocation than
 // they save in per-connection amortization.
 inline constexpr size_t kEmitBatchThreshold = 20;
+
+// Most messages left waiting in one data or control input queue once a pass
+// through the graph has finished. Messages wait when an operator cannot
+// consume them yet, typically because another input of a join has stopped
+// arriving. Past this bound the oldest are dropped, so a stalled input cannot
+// grow the other queues without limit. Messages in flight during a pass are
+// not counted: a burst of any size goes through operators that consume it.
+inline constexpr size_t kDefaultMaxQueueMessages = 1440;
+
+// The bound new operators start with: RTBOT_MAX_QUEUE_MESSAGES when set (0
+// means unbounded), kDefaultMaxQueueMessages otherwise. Read once per process.
+inline size_t default_max_queue_messages() {
+  static const size_t value = [] {
+    const char* text = std::getenv("RTBOT_MAX_QUEUE_MESSAGES");
+    if (text == nullptr) return kDefaultMaxQueueMessages;
+    size_t parsed = 0;
+    bool valid = *text != '\0';
+    for (const char* c = text; valid && *c != '\0'; ++c) {
+      const size_t digit = static_cast<size_t>(*c - '0');
+      valid = *c >= '0' && *c <= '9' && parsed <= (std::numeric_limits<size_t>::max() - digit) / 10;
+      if (valid) parsed = parsed * 10 + digit;
+    }
+    if (!valid) throw std::invalid_argument("RTBOT_MAX_QUEUE_MESSAGES must be an unsigned integer");
+    return parsed;
+  }();
+  return value;
+}
 
 // Queue of messages for ports
 using MessageQueue = std::deque<std::unique_ptr<BaseMessage>>;
@@ -64,6 +94,24 @@ class Operator {
   virtual ~Operator() = default;
 
   virtual std::string type_name() const = 0;
+
+  size_t max_queue_messages() const { return max_queue_messages_; }
+
+  // 0 means unbounded. Queues already over the new bound keep their newest messages.
+  void set_max_queue_messages(size_t max_messages) {
+    max_queue_messages_ = max_messages;
+    trim_own_input_queues();
+  }
+
+  // Applies the bound to this operator and the operators it contains. The host
+  // of a graph (Program, or a test driving operators by hand) calls it when a
+  // pass has finished, which is when anything still queued is truly waiting.
+  virtual void trim_input_queues() {
+    trim_own_input_queues();
+    if (const auto* children = children_ops()) {
+      for (const auto& [_, child] : *children) child->trim_input_queues();
+    }
+  }
 
   // Composite operators (Pipeline, TriggerSet) override to expose their
   // internal operators. Returning nullptr — the common case — means "no
@@ -134,6 +182,8 @@ class Operator {
     for (auto& port : control_ports_) {
         StateSerializer::deserialize_message_queue(it, port.queue);
     }
+    // A state saved with longer queues than the current bound keeps its newest messages.
+    trim_own_input_queues();
   }
 
   virtual void restore_data_from_json(const nlohmann::json& j) {
@@ -739,7 +789,17 @@ class Operator {
     return false;  
   }
 
+  void trim_own_input_queues() {
+    if (max_queue_messages_ == 0) return;
+    for (auto* ports : {&data_ports_, &control_ports_}) {
+      for (auto& port : *ports) {
+        while (port.queue.size() > max_queue_messages_) port.queue.pop_front();
+      }
+    }
+  }
+
   std::string id_;
+  size_t max_queue_messages_{default_max_queue_messages()};
   std::vector<PortInfo> data_ports_;
   std::vector<PortInfo> control_ports_;
   std::vector<OutputPortInfo> output_ports_;

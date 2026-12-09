@@ -146,6 +146,13 @@ class KeyedPipeline : public Operator {
   bool operator==(const KeyedPipeline& other) const { return equals(other); }
   bool operator!=(const KeyedPipeline& other) const { return !(*this == other); }
 
+  void trim_input_queues() override {
+    Operator::trim_input_queues();
+    for (auto& [_, sub_graph] : sub_graphs_) {
+      for (auto& [__, op] : sub_graph.operators) op->trim_input_queues();
+    }
+  }
+
  protected:
   void process_data(bool debug = false) override {
     auto& input_queue = get_data_queue(0);

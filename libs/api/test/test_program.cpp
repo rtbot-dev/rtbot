@@ -1627,3 +1627,46 @@ SCENARIO("Program validates and executes IIR, WindowMinMax, and 64-bit timestamp
     REQUIRE(rs_typed->get_snap_first() == true);
   }
 }
+SCENARIO("Program processes bursts longer than the operator queue bound", "[program][queue_bound]") {
+  GIVEN("A program that adds two inputs") {
+    std::string program_json = R"({
+      "operators": [
+        {"type": "Input", "id": "input1", "portTypes": ["number", "number"]},
+        {"type": "Addition", "id": "sum", "numPorts": 2},
+        {"type": "Output", "id": "output1", "portTypes": ["number"]}
+      ],
+      "connections": [
+        {"from": "input1", "to": "sum", "fromPort": "o1", "toPort": "i1"},
+        {"from": "input1", "to": "sum", "fromPort": "o2", "toPort": "i2"},
+        {"from": "sum", "to": "output1", "fromPort": "o1", "toPort": "i1"}
+      ],
+      "entryOperator": "input1",
+      "output": {
+        "output1": ["o1"]
+      }
+    })";
+
+    Program program(program_json);
+
+    WHEN("One batch carries more messages per port than a queue holds") {
+      const size_t count = 3 * kDefaultMaxQueueMessages + 17;
+      std::map<std::string, std::vector<std::unique_ptr<BaseMessage>>> burst;
+      for (size_t i = 1; i <= count; ++i) {
+        burst["i1"].push_back(create_message<NumberData>(i, NumberData{double(i)}));
+        burst["i2"].push_back(create_message<NumberData>(i, NumberData{1.0}));
+      }
+      auto batch = program.receive_batch(burst);
+
+      THEN("Every message is processed, in order") {
+        const auto& msgs = batch["output1"]["o1"];
+        REQUIRE(msgs.size() == count);
+        for (size_t i = 0; i < count; ++i) {
+          const auto* out = dynamic_cast<const Message<NumberData>*>(msgs[i].get());
+          REQUIRE(out != nullptr);
+          REQUIRE(out->time == static_cast<timestamp_t>(i + 1));
+          REQUIRE(out->data.value == double(i + 2));
+        }
+      }
+    }
+  }
+}
